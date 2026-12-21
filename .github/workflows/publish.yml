@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   publish:
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -127,3 +129,40 @@ jobs:
           APP_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: bash .github/scripts/export-offline-image.sh
+
+  mirror:
+    needs: publish
+    if: always() && !cancelled() && needs.publish.outputs.digest != ''
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    timeout-minutes: 25
+    steps:
+      - name: Copy both platforms from GHCR to Tencent Cloud
+        env:
+          NS: ${{ secrets.TCR_NAMESPACE }}
+          USERNAME: ${{ secrets.TCR_USERNAME }}
+          PASSWORD: ${{ secrets.TCR_PASSWORD }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$NS$USERNAME$PASSWORD" ]]; then
+            echo "::warning::TCR secrets missing. Skipping Tencent Cloud."
+            exit 0
+          fi
+          : "${NS:?Missing TCR_NAMESPACE}" "${USERNAME:?Missing TCR_USERNAME}" "${PASSWORD:?Missing TCR_PASSWORD}"
+          host=ccr.ccs.tencentyun.com
+          target="$host/$NS/${GITHUB_REPOSITORY#*/}"
+          source="ghcr.io/${GITHUB_REPOSITORY,,}@$DIGEST"
+          command -v skopeo || { sudo apt-get update && sudo apt-get install -y skopeo; }
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/tcr-auth.json"
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          printf '%s' "$PASSWORD" | skopeo login --username "$USERNAME" --password-stdin "$host"
+          for tag in "sha-$GITHUB_SHA" latest; do
+            skopeo copy --retry-times 3 --all "docker://$source" "docker://$target:$tag"
+          done
+          for arch in amd64 arm64; do
+            skopeo --override-arch "$arch" inspect "docker://$target:latest" | jq -e --arg arch "$arch" '.Architecture == $arch'
+          done
